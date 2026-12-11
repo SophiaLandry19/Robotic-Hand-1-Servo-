@@ -1,0 +1,117 @@
+/*
+  5-Servo Robotic Hand - Arduino Uno
+  ----------------------------------
+  Works with the webcam script that sends servo pulse widths.
+
+  The script sends one line at a time, 5 numbers in microseconds,
+  in this order:  thumb, index, middle, ring+pinky, opposable thumb
+      example:  "1472,544,544,544,1000\n"
+  When the script quits it sends "x\n" and every servo switches off (goes limp).
+
+  Wiring:
+    Servo RED    -> external 5-6V supply (+)   (NOT the Arduino 5V pin)
+    Servo BROWN  -> supply (-)  AND  Arduino GND   (common ground)
+    Servo ORANGE -> the pin listed below
+*/
+
+#include <Servo.h>
+
+const int NUM = 5;
+
+// Order MUST match the Python script: thumb, index, middle, ring+pinky, opposable
+const int PINS[NUM] = {
+  9,   // 1 thumb bend       (MG996R, pulls the thumb finger string)
+  3,   // 2 index            (MG996R)
+  5,   // 3 middle           (MG996R)
+  6,   // 4 ring + pinky     (MG996R, both strings on one horn)
+  10   // 5 opposable thumb  (mini servo, swings the thumb joint)
+};
+
+// Pulse limits in microseconds. The script's setup mode can go a little past
+// the normal 544-2400 range to reach each servo's real end stops (400-2548).
+const int MIN_US = 400;
+const int MAX_US = 2600;
+
+const long BAUD = 9600;   // must match BAUD = 9600 in the Python script
+
+Servo servos[NUM];
+char buf[64];
+byte len = 0;
+bool overflow = false;    // true if the current line got too long
+
+void allOff() {
+  for (int i = 0; i < NUM; i++) {
+    if (servos[i].attached()) servos[i].detach();
+  }
+}
+
+// Reads one whole number from text. Returns false if it isn't a plain number.
+bool readNumber(const char* text, int* out) {
+  if (*text == '\0') return false;
+  long value = 0;
+  for (const char* p = text; *p; p++) {
+    if (*p < '0' || *p > '9') return false;
+    value = value * 10 + (*p - '0');
+    if (value > 10000) return false;
+  }
+  *out = (int)value;
+  return true;
+}
+
+void handleLine(char* line) {
+  if (line[0] == 'x' && line[1] == '\0') {   // the script quit
+    allOff();
+    return;
+  }
+
+  // Split into exactly 5 numbers. Anything else is ignored, so a garbled
+  // or half-received line can never slam a finger to the end of its travel.
+  int v[NUM];
+  int count = 0;
+  char* start = line;
+  for (char* p = line; ; p++) {
+    if (*p == ',' || *p == '\0') {
+      bool end = (*p == '\0');
+      *p = '\0';
+      if (count >= NUM || !readNumber(start, &v[count])) return;
+      if (v[count] < MIN_US || v[count] > MAX_US) return;
+      count++;
+      if (end) break;
+      start = p + 1;
+    }
+  }
+  if (count != NUM) return;
+
+  for (int i = 0; i < NUM; i++) {
+    // Servos only switch on once the script sends a real position,
+    // so nothing jumps when the Arduino first powers up.
+    if (!servos[i].attached()) {
+      servos[i].writeMicroseconds(v[i]);       // set the position first...
+      servos[i].attach(PINS[i], MIN_US, MAX_US); // ...then switch the servo on
+      delay(30);   // stagger switch-on so the supply isn't hit all at once
+    }
+    servos[i].writeMicroseconds(v[i]);
+  }
+}
+
+void setup() {
+  Serial.begin(BAUD);
+}
+
+void loop() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\n') {
+      buf[len] = '\0';
+      if (!overflow && len > 0) handleLine(buf);
+      len = 0;
+      overflow = false;
+    } else if (c == '\r') {
+      // ignore (Windows line endings)
+    } else if (len < sizeof(buf) - 1) {
+      buf[len++] = c;
+    } else {
+      overflow = true;   // line too long - throw the whole line away
+    }
+  }
+}
