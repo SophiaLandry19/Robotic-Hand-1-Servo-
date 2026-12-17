@@ -1,47 +1,31 @@
-/*
-  5-Servo Robotic Hand - Arduino Uno
-  ----------------------------------
-  Works with the webcam script that sends servo pulse widths.
-
-  The script sends one line at a time, 5 numbers in microseconds,
-  in this order:  thumb, index, middle, ring+pinky, opposable thumb
-      example:  "1472,544,544,544,1000\n"
-  When the script quits it sends "x\n" and every servo switches off (goes limp).
-
-  Wiring:
-    Servo RED    -> external 5-6V supply (+)   (NOT the Arduino 5V pin)
-    Servo BROWN  -> supply (-)  AND  Arduino GND   (common ground)
-    Servo ORANGE -> the pin listed below
-*/
+// Robot hand - 5 servos, controlled by the Python script in VS Code.
+//
+// The Python script sends one line of text for every move, like:
+//     1500,544,544,544,544
+// That is five pulse widths in microseconds, one for each servo, in order:
+//     thumb, index, middle, ring+pinky, opposable thumb
+// A line with just  x  switches every servo off (the script sends it on quit).
+//
+// Servo signal (yellow) wires go to these Arduino pins:
+//     thumb = 3, index = 5, middle = 6, ring+pinky = 9, opposable thumb = 10
 
 #include <Servo.h>
 
-const int NUM = 5;
+const int SERVO_COUNT = 5;
+const int PINS[SERVO_COUNT] = {3, 5, 6, 9, 10};
 
-// Order MUST match the Python script: thumb, index, middle, ring+pinky, opposable
-const int PINS[NUM] = {
-  9,   // 1 thumb bend       (MG996R, pulls the thumb finger string)
-  3,   // 2 index            (MG996R)
-  5,   // 3 middle           (MG996R)
-  6,   // 4 ring + pinky     (MG996R, both strings on one horn)
-  10   // 5 opposable thumb  (mini servo, swings the thumb joint)
-};
+const int LOWEST_PULSE = 400;    // shortest pulse allowed (microseconds)
+const int HIGHEST_PULSE = 2600;  // longest pulse allowed (microseconds)
 
-// Pulse limits in microseconds. The script's setup mode can go a little past
-// the normal 544-2400 range to reach each servo's real end stops (400-2548).
-const int MIN_US = 400;
-const int MAX_US = 2600;
+Servo servos[SERVO_COUNT];
+char line[64];          // the line of text being received
+int lineLength = 0;     // how many letters are in it so far
+bool tooLong = false;   // true if the line ran past 63 letters
 
-const long BAUD = 9600;   // must match BAUD = 9600 in the Python script
-
-Servo servos[NUM];
-char buf[64];
-byte len = 0;
-bool overflow = false;    // true if the current line got too long
-
+// Switch every servo off. They go limp and stop using power.
 void allOff() {
-  for (int i = 0; i < NUM; i++) {
-    if (servos[i].attached()) servos[i].detach();
+  for (int i = 0; i < SERVO_COUNT; i++) {
+    servos[i].detach();
   }
 }
 
@@ -58,60 +42,55 @@ bool readNumber(const char* text, int* out) {
   return true;
 }
 
-void handleLine(char* line) {
-  if (line[0] == 'x' && line[1] == '\0') {   // the script quit
+// Acts on one complete line of text from the Python script.
+void handleLine(char* text) {
+  if (text[0] == 'x' && text[1] == '\0') {   // the script quit
     allOff();
     return;
   }
 
-  // Split into exactly 5 numbers. Anything else is ignored, so a garbled
-  // or half-received line can never slam a finger to the end of its travel.
-  int v[NUM];
+  int pulses[SERVO_COUNT];
   int count = 0;
-  char* start = line;
-  for (char* p = line; ; p++) {
-    if (*p == ',' || *p == '\0') {
-      bool end = (*p == '\0');
-      *p = '\0';
-      if (count >= NUM || !readNumber(start, &v[count])) return;
-      if (v[count] < MIN_US || v[count] > MAX_US) return;
-      count++;
-      if (end) break;
-      start = p + 1;
-    }
+  char* part = strtok(text, ",");
+  while (part != NULL) {
+    if (count >= SERVO_COUNT) return;               // too many numbers
+    if (!readNumber(part, &pulses[count])) return;  // not a number
+    count++;
+    part = strtok(NULL, ",");
   }
-  if (count != NUM) return;
+  if (count != SERVO_COUNT) return;                 // too few numbers
 
-  for (int i = 0; i < NUM; i++) {
-    // Servos only switch on once the script sends a real position,
-    // so nothing jumps when the Arduino first powers up.
+  for (int i = 0; i < SERVO_COUNT; i++) {
+    int pulse = constrain(pulses[i], LOWEST_PULSE, HIGHEST_PULSE);
     if (!servos[i].attached()) {
-      servos[i].writeMicroseconds(v[i]);       // set the position first...
-      servos[i].attach(PINS[i], MIN_US, MAX_US); // ...then switch the servo on
-      delay(30);   // stagger switch-on so the supply isn't hit all at once
+      // Set the position first, so the servo does not jump to the middle.
+      servos[i].writeMicroseconds(pulse);
+      servos[i].attach(PINS[i], LOWEST_PULSE, HIGHEST_PULSE);
     }
-    servos[i].writeMicroseconds(v[i]);
+    servos[i].writeMicroseconds(pulse);
   }
 }
 
 void setup() {
-  Serial.begin(BAUD);
+  Serial.begin(9600);   // must match BAUD = 9600 in the Python script
+  // The servos stay off until the first line arrives from Python.
 }
 
 void loop() {
   while (Serial.available() > 0) {
-    char c = (char)Serial.read();
-    if (c == '\n') {
-      buf[len] = '\0';
-      if (!overflow && len > 0) handleLine(buf);
-      len = 0;
-      overflow = false;
+    char c = Serial.read();
+    if (c == '\n') {                  // end of a line: act on it
+      line[lineLength] = '\0';
+      if (!tooLong) handleLine(line);
+      lineLength = 0;
+      tooLong = false;
     } else if (c == '\r') {
       // ignore (Windows line endings)
-    } else if (len < sizeof(buf) - 1) {
-      buf[len++] = c;
+    } else if (lineLength < (int)sizeof(line) - 1) {
+      line[lineLength] = c;
+      lineLength++;
     } else {
-      overflow = true;   // line too long - throw the whole line away
+      tooLong = true;                 // throw this line away
     }
   }
 }
