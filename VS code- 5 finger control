@@ -4,6 +4,7 @@ Watches your hand through the webcam and measures how bent each finger is
 (0 = straight, 100 = fully curled). Sends five numbers to the Arduino:
     thumb, index, middle, ring+pinky, opposable thumb
 
+Arduino: upload robot_hand_5_servos.ino first (BAUD 9600, pins 3,5,6,9,10)
 Run:   press the Run button in VS Code
 Keys (click the camera window first):
     o = save your OPEN hand as 0%
@@ -75,9 +76,9 @@ from mediapipe.tasks.python import vision
 
 # ---------------- settings you may want to change ----------------
 PORT = None        # None = find the Arduino automatically.
-                   # Or type it in, e.g. "/dev/cu.usbserial-10"
+                   # Or type it in, e.g. "COM5" or "/dev/cu.usbserial-10"
 BAUD = 9600        # must match Serial.begin() in the Arduino sketch
-CAMERA = 1         # 0 = built-in webcam, 1 = second camera
+CAMERA = 1         # 0 = built-in webcam, 1 = second (USB) camera
 SMOOTHING = 0.3    # 0.1 = smooth and slow, 1.0 = instant and jittery
 MARGIN = 0.1       # dead zone at each end after calibrating (0 to 0.3)
 
@@ -319,22 +320,15 @@ def main():
     arduino = None
     if port:
         try:
-            arduino = serial.Serial(port, BAUD, timeout=1, write_timeout=1)
+            arduino = serial.Serial(port, BAUD, timeout=1)
+            time.sleep(2)  # the Arduino restarts when the port opens
+            print(f"Connected to the Arduino on {port}")
         except serial.SerialException as error:
-            if "busy" in str(error).lower():
-                raise SystemExit(
-                    f"The Arduino port {port} is busy - another program is "
-                    "using it.\nClose the Arduino IDE's Serial Monitor (or "
-                    "quit the Arduino IDE), stop any other copy of this "
-                    "script, then run again.")
-            raise SystemExit(f"Could not open the Arduino on {port}: {error}\n"
-                             "Unplug the USB cable, plug it back in, and "
-                             "run again.")
-        time.sleep(2)  # the Arduino restarts when the port opens
-        arduino.reset_input_buffer()
-        print(f"Connected to the Arduino on {port}")
-    else:
-        print("No Arduino found - running camera only (preview mode).")
+            print(f"Could not open {port}: {error}")
+            print("Close the Arduino IDE Serial Monitor and run again.")
+            arduino = None
+    if not arduino:
+        print("No Arduino connected - running camera only (preview mode).")
 
     base = mp_python.BaseOptions(model_asset_path=MODEL_FILE)
     options = vision.HandLandmarkerOptions(
@@ -343,15 +337,9 @@ def main():
         num_hands=1,
     )
     camera = cv2.VideoCapture(CAMERA)
-    if not camera.isOpened() and CAMERA != 0:
-        print(f"Camera {CAMERA} not found - trying the built-in camera (0).")
-        camera = cv2.VideoCapture(0)
     if not camera.isOpened():
-        if arduino:
-            arduino.close()
-        raise SystemExit("Could not open the camera. On a Mac: System "
-                         "Settings > Privacy & Security > Camera, turn on "
-                         "Visual Studio Code, then quit and reopen VS Code.")
+        raise SystemExit("Could not open the camera. "
+                         "Check camera permission.")
 
     lo, hi = load_calibration()
     straight, curled = load_positions()
@@ -368,7 +356,6 @@ def main():
     note = ""
     note_until = 0.0
     start = time.monotonic()
-    last_stamp = -1
 
     with vision.HandLandmarker.create_from_options(options) as tracker:
         while True:
@@ -376,9 +363,9 @@ def main():
             if not ok:
                 misses += 1
                 if misses > 100:  # about 5 seconds with no picture
-                    print("The camera sent no picture. Quit VS Code "
-                          "(Cmd+Q), reopen it and run again. If that "
-                          "fails, change CAMERA = 0 to CAMERA = 1.")
+                    print("The camera sent no picture. Quit VS Code, "
+                          "reopen it and run again. If that fails, "
+                          "change CAMERA = 1 to CAMERA = 0 (or 0 to 1).")
                     break
                 time.sleep(0.05)
                 continue
@@ -387,9 +374,7 @@ def main():
             h, w = frame.shape[:2]
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-            # MediaPipe needs every timestamp to be bigger than the last one
-            stamp = max(int((time.monotonic() - start) * 1000), last_stamp + 1)
-            last_stamp = stamp
+            stamp = int((time.monotonic() - start) * 1000)
             result = tracker.detect_for_video(image, stamp)
 
             seen = bool(result.hand_landmarks
