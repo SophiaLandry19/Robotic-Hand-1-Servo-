@@ -1,0 +1,161 @@
+/*
+  Bionic Hand – 6 servos (webcam control)
+  ---------------------------------------
+  Upload with the Arduino IDE (Board: Arduino Uno).
+
+  Wiring (signal wires only – all servo red wires go to the breadboard + rail,
+  all servo brown/black wires go to the breadboard – rail, and the Arduino GND
+  must ALSO go to the – rail so everything shares one ground):
+
+      Finger          Arduino pin
+      -------------   -----------
+      Thumb (curl)        3
+      Index               5
+      Middle              6
+      Ring   (NEW)       11   <-- new 6th servo
+      Pinky               9   (was ring + pinky together)
+      Opposable thumb    10   (mini servo)
+
+  Serial protocol (from the Python script, 115200 baud):
+      $t,i,m,r,p,o\n      each value = 0..100  (0 = fully open, 100 = fully closed)
+      e.g.  $0,100,100,0,0,50
+
+  Typing commands in the Serial Monitor (set it to "Newline", 115200 baud):
+      open    -> open every finger
+      close   -> close every finger
+      test    -> close/open each servo one at a time (good for checking wiring)
+*/
+
+#include <Servo.h>
+
+const uint8_t NUM_SERVOS = 6;
+
+// Order everywhere in this sketch: Thumb, Index, Middle, Ring, Pinky, Opposable
+const uint8_t SERVO_PINS[NUM_SERVOS] = { 3, 5, 6, 11, 9, 10 };
+const char* const NAMES[NUM_SERVOS]  = { "Thumb", "Index", "Middle", "Ring", "Pinky", "Opposable" };
+
+// ---- Calibrate these for your hand ----------------------------------------
+// Angle (0-180) where each finger is fully OPEN and fully CLOSED.
+// If a finger moves the wrong way, swap its two numbers.
+int OPEN_ANGLE[NUM_SERVOS]   = {   0,   0,   0,   0,   0,  20 };
+int CLOSED_ANGLE[NUM_SERVOS] = { 180, 180, 180, 180, 180, 160 };
+// ---------------------------------------------------------------------------
+
+const unsigned long SIGNAL_TIMEOUT_MS = 2000;  // no data for 2 s -> open the hand
+
+Servo servos[NUM_SERVOS];
+int currentAngle[NUM_SERVOS];
+
+char lineBuf[48];
+uint8_t lineLen = 0;
+unsigned long lastPacketMs = 0;
+bool timedOut = true;
+
+int percentToAngle(uint8_t i, int pct) {
+  pct = constrain(pct, 0, 100);
+  return map(pct, 0, 100, OPEN_ANGLE[i], CLOSED_ANGLE[i]);
+}
+
+void setFinger(uint8_t i, int pct) {
+  int a = percentToAngle(i, pct);
+  if (a != currentAngle[i]) {
+    servos[i].write(a);
+    currentAngle[i] = a;
+  }
+}
+
+void setAll(int pct) {
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) setFinger(i, pct);
+}
+
+void runTest() {
+  Serial.println(F("Test: moving each servo one at a time"));
+  setAll(0);
+  delay(600);
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    Serial.print(F("  "));
+    Serial.print(NAMES[i]);
+    Serial.print(F(" (pin "));
+    Serial.print(SERVO_PINS[i]);
+    Serial.println(F(")"));
+    setFinger(i, 100);
+    delay(800);
+    setFinger(i, 0);
+    delay(500);
+  }
+  Serial.println(F("Test done"));
+}
+
+// Parses "$t,i,m,r,p,o". Returns true if all 6 numbers were read.
+bool parsePacket(const char* s, int out[NUM_SERVOS]) {
+  if (s[0] != '$') return false;
+  s++;
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    if (*s < '0' || *s > '9') return false;
+    int v = 0;
+    while (*s >= '0' && *s <= '9') {
+      v = v * 10 + (*s - '0');
+      s++;
+    }
+    out[i] = v;
+    if (i < NUM_SERVOS - 1) {
+      if (*s != ',') return false;
+      s++;
+    }
+  }
+  return true;
+}
+
+void handleLine(char* s) {
+  int values[NUM_SERVOS];
+  if (parsePacket(s, values)) {
+    for (uint8_t i = 0; i < NUM_SERVOS; i++) setFinger(i, values[i]);
+    lastPacketMs = millis();
+    timedOut = false;
+  } else if (strcmp(s, "open") == 0) {
+    setAll(0);
+    Serial.println(F("Opened"));
+  } else if (strcmp(s, "close") == 0) {
+    setAll(100);
+    Serial.println(F("Closed"));
+  } else if (strcmp(s, "test") == 0) {
+    runTest();
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  // Attach servos one at a time so they don't all draw current at once.
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
+    currentAngle[i] = OPEN_ANGLE[i];
+    servos[i].write(OPEN_ANGLE[i]);   // set start position before attaching
+    servos[i].attach(SERVO_PINS[i]);
+    delay(250);
+  }
+
+  Serial.println(F("Bionic hand ready (6 servos). Commands: open, close, test"));
+}
+
+void loop() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (lineLen > 0) {
+        lineBuf[lineLen] = '\0';
+        handleLine(lineBuf);
+        lineLen = 0;
+      }
+    } else if (lineLen < sizeof(lineBuf) - 1) {
+      lineBuf[lineLen++] = c;
+    } else {
+      lineLen = 0;  // line too long, throw it away
+    }
+  }
+
+  // Safety: if the laptop stops sending, relax the hand.
+  if (!timedOut && millis() - lastPacketMs > SIGNAL_TIMEOUT_MS) {
+    setAll(0);
+    timedOut = true;
+  }
+}
