@@ -1,0 +1,162 @@
+"""
+Bionic Hand - webcam controller (6 servos)
+Run this in VS Code AFTER uploading bionic_hand_6servo.ino to the Arduino
+and CLOSING the Arduino IDE Serial Monitor (only one program can use the port).
+
+Setup (VS Code terminal, Python 3.9 - 3.12):
+    pip install opencv-python mediapipe==0.10.14 pyserial
+
+Run:
+    python hand_control.py              # finds the Arduino automatically
+    python hand_control.py COM5         # Windows: pick the port yourself
+    python hand_control.py /dev/cu.usbmodem14101   # Mac
+
+Keys in the video window:  q = quit,  o = open hand,  p = pause/resume tracking
+"""
+
+import math
+import sys
+import time
+
+import cv2
+import mediapipe as mp
+import serial
+import serial.tools.list_ports
+
+BAUD = 115200
+CAMERA_INDEX = 0          # change to 1 if the wrong webcam opens
+SEND_HZ = 30              # packets per second sent to the Arduino
+SMOOTHING = 0.35          # 0 = frozen, 1 = no smoothing (jittery)
+
+# Order must match the Arduino sketch: Thumb, Index, Middle, Ring, Pinky, Opposable
+NAMES = ["Thumb", "Index", "Middle", "Ring", "Pinky", "Opposable"]
+PINS = [3, 5, 6, 11, 9, 10]
+
+# MediaPipe landmark ids (base joint, middle joint, fingertip)
+FINGERS = {
+    "Index":  (5, 6, 8),
+    "Middle": (9, 10, 12),
+    "Ring":   (13, 14, 16),   # now its own servo
+    "Pinky":  (17, 18, 20),
+}
+
+
+def find_port():
+    if len(sys.argv) > 1:
+        return sys.argv[1]
+    for p in serial.tools.list_ports.comports():
+        text = f"{p.description} {p.manufacturer or ''} {p.device}".lower()
+        if any(k in text for k in ("arduino", "ch340", "usbmodem", "usbserial", "wchusb")):
+            return p.device
+    ports = [p.device for p in serial.tools.list_ports.comports()]
+    sys.exit(f"Arduino not found. Ports seen: {ports}. Run: python hand_control.py <PORT>")
+
+
+def joint_angle(a, b, c):
+    """Angle at point b (degrees) between b->a and b->c. 180 = straight."""
+    v1 = (a.x - b.x, a.y - b.y, a.z - b.z)
+    v2 = (c.x - b.x, c.y - b.y, c.z - b.z)
+    dot = sum(p * q for p, q in zip(v1, v2))
+    n1 = math.sqrt(sum(p * p for p in v1))
+    n2 = math.sqrt(sum(q * q for q in v2))
+    if n1 == 0 or n2 == 0:
+        return 180.0
+    return math.degrees(math.acos(max(-1.0, min(1.0, dot / (n1 * n2)))))
+
+
+def dist(a, b):
+    return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2)
+
+
+def scale(value, open_val, closed_val):
+    """Map a measurement to 0 (open) .. 100 (closed), clipped."""
+    pct = (value - open_val) / (closed_val - open_val) * 100
+    return max(0.0, min(100.0, pct))
+
+
+def hand_to_percents(lm):
+    out = {}
+    # Fingers: straight ~170 deg -> 0 %, curled ~60 deg -> 100 %
+    for name, (base, mid, tip) in FINGERS.items():
+        out[name] = scale(joint_angle(lm[base], lm[mid], lm[tip]), 170, 60)
+
+    # Thumb curl: bend at the thumb's middle joint
+    out["Thumb"] = scale(joint_angle(lm[2], lm[3], lm[4]), 165, 110)
+
+    # Opposable thumb: how close the thumb tip gets to the pinky base,
+    # measured relative to palm size so it works near or far from the camera
+    palm = dist(lm[0], lm[9]) or 1e-6
+    out["Opposable"] = scale(dist(lm[4], lm[17]) / palm, 1.1, 0.35)
+
+    return [out[n] for n in NAMES]
+
+
+def main():
+    port = find_port()
+    print(f"Connecting to Arduino on {port} ...")
+    arduino = serial.Serial(port, BAUD, timeout=0)
+    time.sleep(2)  # Arduino resets when the port opens
+
+    cap = cv2.VideoCapture(CAMERA_INDEX)
+    if not cap.isOpened():
+        sys.exit("Could not open the webcam. Try CAMERA_INDEX = 1.")
+
+    hands = mp.solutions.hands.Hands(
+        max_num_hands=1, min_detection_confidence=0.7, min_tracking_confidence=0.6
+    )
+    draw = mp.solutions.drawing_utils
+
+    smoothed = [0.0] * 6
+    last_send = 0.0
+    paused = False
+
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            frame = cv2.flip(frame, 1)  # mirror view
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            result = hands.process(rgb)
+
+            if result.multi_hand_landmarks and not paused:
+                lm_set = result.multi_hand_landmarks[0]
+                draw.draw_landmarks(frame, lm_set, mp.solutions.hands.HAND_CONNECTIONS)
+                target = hand_to_percents(lm_set.landmark)
+                smoothed = [s + SMOOTHING * (t - s) for s, t in zip(smoothed, target)]
+
+                now = time.time()
+                if now - last_send >= 1.0 / SEND_HZ:
+                    packet = "$" + ",".join(str(int(round(v))) for v in smoothed) + "\n"
+                    arduino.write(packet.encode())
+                    last_send = now
+
+            # On-screen readout
+            for i, (name, pin, val) in enumerate(zip(NAMES, PINS, smoothed)):
+                y = 30 + i * 28
+                cv2.putText(frame, f"{name:<9} pin {pin:>2}", (10, y),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+                cv2.rectangle(frame, (190, y - 14), (190 + int(val * 1.5), y), (0, 200, 255), -1)
+                cv2.rectangle(frame, (190, y - 14), (340, y), (255, 255, 255), 1)
+            if paused:
+                cv2.putText(frame, "PAUSED (press p)", (10, 210),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+
+            cv2.imshow("Bionic Hand - q quit | o open | p pause", frame)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
+                break
+            if key == ord("o"):
+                smoothed = [0.0] * 6
+                arduino.write(b"$0,0,0,0,0,0\n")
+            if key == ord("p"):
+                paused = not paused
+    finally:
+        arduino.write(b"$0,0,0,0,0,0\n")  # open the hand on exit
+        arduino.close()
+        cap.release()
+        cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
